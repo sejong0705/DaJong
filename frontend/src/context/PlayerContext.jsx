@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { fitBriefingToDuration, getBriefing } from '../api/briefing'
-import { createAudioAnalyser } from '../utils/audioAnalyser'
+import { fitBriefingToDuration, getBriefing, refreshBriefing } from '../api/briefing'
+import { levelAt, loadEnvelope } from '../utils/audioEnvelope'
 
 /**
  * 앱 전체에서 하나의 플레이어를 공유해요.
@@ -8,9 +8,12 @@ import { createAudioAnalyser } from '../utils/audioAnalyser'
  *
  * 재생 방식은 두 가지예요.
  *   1) mp3 (briefing.audio.url 이 있을 때)
- *      - <audio> 로 S3 mp3 를 재생하고, AnalyserNode 로 실제 목소리 크기를 읽어 orb 를 움직여요.
- *      - 볼륨을 읽으려면 S3 버킷에 CORS 설정이 필요해요. CORS 가 없으면 자동으로 일반 재생으로 바꾸고
- *        orb 는 가짜 파형으로 움직여요 (소리는 정상).
+ *      - 순수 <audio> 로 S3 mp3 를 재생해요 → 화면이 꺼져도 · 다른 앱으로 가도 계속 재생돼요.
+ *        (Web Audio 로 소리를 통과시키면 아이폰에서 화면이 꺼질 때 소리가 끊겨서 쓰지 않아요)
+ *      - orb 의 목소리 크기는 mp3 를 따로 받아 미리 계산한 그래프(utils/audioEnvelope)를 재생 위치에 맞춰 읽어요.
+ *        S3 CORS 설정이 없으면 계산을 못 해서 가짜 파형으로 움직여요 (소리는 정상).
+ *      - 잠금화면 · 알림창에 제목과 재생/일시정지/이동 버튼을 띄워요 (Media Session API).
+ *      - 임시 주소(presigned URL)가 만료돼 재생이 실패하면 새 주소를 받아 이어서 재생해요.
  *   2) 브라우저 음성 합성 (mp3 가 없는 예전 방송 · 목업)
  *      - briefing.timeline 의 문장을 하나씩 읽어요. 문장마다 추정한 시작/끝 시간이 있어서
  *        진행바 · 챕터 · 15초 이동을 그대로 쓸 수 있어요.
@@ -65,8 +68,8 @@ export function PlayerProvider({ children }) {
 
   // mp3
   const audioRef = useRef(null) // <audio> (앱 전체에서 하나)
-  const analyserRef = useRef(null)
-  const corsRef = useRef(true) // false 가 되면 CORS 없이 재생 (볼륨은 못 읽음)
+  const envelopeRef = useRef(null) // { step, levels } 미리 계산한 목소리 크기 (없으면 가짜 파형)
+  const refreshedRef = useRef(false) // 이 방송의 주소를 이미 새로 받았는지 (무한 재시도 방지)
 
   // 브라우저 음성
   const sentencesRef = useRef([])
@@ -91,15 +94,14 @@ export function PlayerProvider({ children }) {
 
   // ================================================================ mp3
 
-  /** <audio> 만들기. CORS 가 막히면 crossOrigin 없이 새로 만들어요 (한 번 연결한 요소는 되돌릴 수 없어서) */
+  /** <audio> 만들기 (앱 전체에서 하나) */
   const ensureAudio = useCallback(() => {
     if (audioRef.current) return audioRef.current
     const a = new Audio()
     a.preload = 'auto'
-    if (corsRef.current) a.crossOrigin = 'anonymous'
 
     a.addEventListener('loadedmetadata', () => {
-      if (a !== audioRef.current || !Number.isFinite(a.duration)) return
+      if (!Number.isFinite(a.duration)) return
       setDuration(a.duration)
       // 서버가 길이를 몰랐던 mp3 면 목차 · 진행바를 실제 길이에 맞춰요
       const b = briefingRef.current
@@ -109,27 +111,38 @@ export function PlayerProvider({ children }) {
         setBriefing(fitted)
       }
     })
+    // 잠금화면 · 이어폰 버튼 · 전화 수신 등 화면 밖에서 재생/정지돼도 상태를 맞춰요
+    a.addEventListener('play', () => {
+      playingRef.current = true
+      setIsPlaying(true)
+    })
+    a.addEventListener('pause', () => {
+      if (!a.ended) stopPlaying()
+    })
     a.addEventListener('ended', () => {
-      if (a !== audioRef.current) return
       stopPlaying()
       setTime(durationRef.current)
     })
     a.addEventListener('error', () => {
-      if (a !== audioRef.current || !a.getAttribute('src')) return
-      if (corsRef.current) {
-        // 대부분 S3 CORS 설정이 없어서예요 → CORS 없이 다시 불러오기 (소리는 나지만 볼륨은 못 읽음)
-        console.warn('[mp3] CORS 로 불러오지 못해 일반 재생으로 바꿔요. orb 는 가짜 파형으로 움직여요.')
-        corsRef.current = false
-        const src = a.src
+      if (!a.getAttribute('src')) return
+      const b = briefingRef.current
+      if (b && !refreshedRef.current) {
+        // 대부분 임시 주소가 만료돼서예요 → 새 주소를 받아 같은 위치부터 이어서 재생
+        refreshedRef.current = true
+        const at = timeRef.current
         const wasPlaying = playingRef.current
-        a.removeAttribute('src')
-        audioRef.current = null
-        analyserRef.current = null
-        const b2 = ensureAudio()
-        b2.src = src
-        b2.playbackRate = rateRef.current
-        b2.currentTime = timeRef.current
-        if (wasPlaying) b2.play().catch(() => stopPlaying())
+        refreshBriefing(b.date)
+          .then((fresh) => {
+            if (!fresh?.audio?.url || briefingRef.current?.date !== b.date) throw new Error('no audio')
+            briefingRef.current = { ...briefingRef.current, audio: fresh.audio }
+            a.src = fresh.audio.url
+            a.currentTime = at
+            if (wasPlaying) return a.play()
+          })
+          .catch(() => {
+            stopPlaying()
+            setError('음성을 불러오지 못했어요. 잠시 후 다시 시도해 주세요.')
+          })
         return
       }
       console.warn('[mp3] 불러오기 실패', a.error)
@@ -232,11 +245,6 @@ export function PlayerProvider({ children }) {
       const a = ensureAudio()
       if (!a.getAttribute('src')) return
       if (Math.abs(a.currentTime - t) > 0.3) a.currentTime = t
-      // 볼륨 분석은 CORS 로 불러온 경우에만 (클릭 안에서 시작해야 해서 여기서 연결)
-      if (corsRef.current) {
-        analyserRef.current ??= createAudioAnalyser(a)
-        analyserRef.current.connect()
-      }
       playingRef.current = true
       setIsPlaying(true)
       a.play().catch((e) => {
@@ -286,11 +294,19 @@ export function PlayerProvider({ children }) {
         setTime(0)
         setDuration(next.audio?.duration || next.timeline.total)
 
+        envelopeRef.current = null
+        refreshedRef.current = false
         if (modeRef.current === 'audio') {
           const a = ensureAudio()
           a.src = next.audio.url
           a.defaultPlaybackRate = rateRef.current
           a.playbackRate = rateRef.current
+          // orb 용 목소리 크기 미리 계산 (실패해도 재생에는 영향 없음 → 가짜 파형)
+          loadEnvelope(next.audio.url)
+            .then((env) => {
+              if (briefingRef.current?.date === next.date) envelopeRef.current = env
+            })
+            .catch((e) => console.info('[orb] 목소리 크기 계산을 건너뛰어요 (가짜 파형 사용):', e.message))
         } else {
           audioRef.current?.removeAttribute('src')
         }
@@ -340,10 +356,78 @@ export function PlayerProvider({ children }) {
     if (modeRef.current === 'audio') {
       const a = audioRef.current
       if (!a || a.paused) return 0
-      return analyserRef.current && corsRef.current ? analyserRef.current.getLevel() : fakeLevel()
+      return envelopeRef.current ? levelAt(envelopeRef.current, a.currentTime) : fakeLevel()
     }
     return speakingRef.current ? fakeLevel() : 0
   }, [])
+
+  // ================================================================ 잠금화면 · 알림창 (Media Session)
+  // 화면이 꺼져도 제목이 보이고, 재생/일시정지 · 15초 이동 · 이전/다음 꼭지 버튼을 쓸 수 있어요.
+  const chapterStarts = useMemo(() => briefing?.timeline?.parts.map((p) => p.start) ?? [], [briefing])
+
+  useEffect(() => {
+    const ms = typeof navigator !== 'undefined' ? navigator.mediaSession : null
+    if (!ms || !briefing) return
+    if (typeof window.MediaMetadata === 'function') {
+      ms.metadata = new window.MediaMetadata({
+        title: briefing.title || 'DawnAir 모닝 브리핑',
+        artist: 'DawnAir',
+        album: briefing.date,
+        artwork: [{ src: `${import.meta.env.BASE_URL}icon.svg`, sizes: '512x512', type: 'image/svg+xml' }],
+      })
+    }
+    const chapterIndex = () => {
+      let i = 0
+      while (i + 1 < chapterStarts.length && chapterStarts[i + 1] <= timeRef.current + 0.5) i++
+      return i
+    }
+    const handlers = {
+      play: () => play(),
+      pause: () => pause(),
+      seekbackward: (d) => skip(-(d?.seekOffset || 15)),
+      seekforward: (d) => skip(d?.seekOffset || 15),
+      seekto: (d) => d?.seekTime != null && seek(d.seekTime),
+      // 꼭지 앞부분(3초 이내)이면 이전 꼭지로, 아니면 지금 꼭지 처음으로
+      previoustrack: () => {
+        const i = chapterIndex()
+        seek(timeRef.current - (chapterStarts[i] ?? 0) > 3 ? chapterStarts[i] : chapterStarts[Math.max(0, i - 1)] ?? 0)
+      },
+      nexttrack: () => {
+        const n = chapterStarts[chapterIndex() + 1]
+        if (n != null) seek(n)
+      },
+    }
+    for (const [action, fn] of Object.entries(handlers)) {
+      try {
+        ms.setActionHandler(action, fn)
+      } catch {
+        // 지원하지 않는 버튼은 건너뛰어요
+      }
+    }
+    return () => {
+      for (const action of Object.keys(handlers)) {
+        try {
+          ms.setActionHandler(action, null)
+        } catch {
+          // 무시
+        }
+      }
+    }
+  }, [briefing, chapterStarts, play, pause, seek, skip])
+
+  // 재생 상태와 진행 위치도 알려줘야 잠금화면 진행바가 맞게 움직여요
+  useEffect(() => {
+    const ms = typeof navigator !== 'undefined' ? navigator.mediaSession : null
+    if (!ms) return
+    ms.playbackState = isPlaying ? 'playing' : briefing ? 'paused' : 'none'
+    if (duration > 0 && ms.setPositionState) {
+      try {
+        ms.setPositionState({ duration, playbackRate: rate, position: Math.min(currentTime, duration) })
+      } catch {
+        // 일부 브라우저는 값이 조금만 어긋나도 에러를 내서 무시
+      }
+    }
+  }, [briefing, isPlaying, currentTime, duration, rate])
 
   const value = useMemo(
     () => ({ briefing, isPlaying, currentTime, duration, rate, error, load, play, pause, toggle, seek, skip, cycleRate, getLevel }),

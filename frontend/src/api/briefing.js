@@ -26,8 +26,8 @@ export const DEFAULT_REGION = 'seoul'
 /** 한국어 TTS 대략적인 읽기 속도 (글자/초). 백엔드 duration_estimate 와 같은 기준 */
 const CHARS_PER_SEC = 7
 
-async function getJson(url) {
-  const res = await fetch(url)
+async function getJson(url, init) {
+  const res = await fetch(url, init)
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`요청 실패 (${res.status})`)
   return res.json()
@@ -36,10 +36,11 @@ async function getJson(url) {
 // ---------------------------------------------------------------- 원본 조회 (날짜별 캐시)
 const rawCache = new Map()
 
-/** { meta, script } 또는 null. 같은 날짜는 한 번만 요청 */
-function fetchRaw(date) {
+/** { meta, script } 또는 null. 같은 날짜는 한 번만 요청 (fresh: 캐시를 무시하고 새로 받기) */
+function fetchRaw(date, fresh = false) {
+  if (fresh) rawCache.delete(date)
   if (!rawCache.has(date)) {
-    const p = isMock ? mockGet(date) : getJson(`${API_BASE}/?date=${date}`)
+    const p = isMock ? mockGet(date) : getJson(`${API_BASE}/?date=${date}`, fresh ? { cache: 'no-store' } : undefined)
     rawCache.set(date, p.catch((e) => {
       rawCache.delete(date) // 실패한 요청은 다음에 다시 시도
       throw e
@@ -198,6 +199,12 @@ function toScript(script, timeline) {
 // ---------------------------------------------------------------- 페이지에서 쓰는 함수 (기존 이름 유지)
 export async function getBriefing(date) {
   const raw = await fetchRaw(date)
+  return raw ? toBriefing(raw.meta, raw.script) : null
+}
+
+/** mp3 임시 주소가 만료됐을 때: 브라우저 · 앱 캐시를 건너뛰고 새 주소로 다시 받기 */
+export async function refreshBriefing(date) {
+  const raw = await fetchRaw(date, true)
   return raw ? toBriefing(raw.meta, raw.script) : null
 }
 
