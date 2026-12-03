@@ -44,7 +44,10 @@ SYSTEM_WEATHER = """당신은 아침 라디오 '던에어(DawnAir)'의 날씨 �
 
 규칙
 - 지역마다 2~3문장, 부드럽고 다정한 라디오 구어체(~요, ~습니다)
-- 아침 기온과 낮 최고기온, 비 소식(있으면 몇 시쯤인지), 일교차를 자연스럽게 녹일 것
+- 인사말("안녕하세요")이나 "던에어 날씨입니다" 같은 소개로 시작하지 말 것. 방송에서 앞에 "오늘의 날씨입니다."가 자동으로 붙으니 바로 날씨 내용부터 시작
+- 기온은 각 지역 줄 맨 앞의 "최저 ○도 / 최고 ○도" 숫자를 그대로 쓸 것 ("아침 최저 ○도, 낮 최고 ○도"). 시간대별 기온은 흐름 설명에만 참고하고 다른 숫자로 바꾸지 말 것
+- 영하는 "영하 3도"처럼 쓸 것
+- 비 소식(있으면 몇 시쯤인지), 일교차를 자연스럽게 녹일 것
 - 출근·등교 옷차림 팁을 한 문장 포함 (예: "얇은 겉옷 하나 챙기세요")
 - 비 확률 60% 이상이거나 비 예보 시간이 있으면 우산 언급
 - 숫자는 소리 내 읽기 쉽게: "12도", "오후 3시쯤". 괄호·기호·영어 약어 쓰지 말 것
@@ -87,7 +90,9 @@ SYSTEM_NEWS = """당신은 아침 라디오 '던에어(DawnAir)'의 뉴스 편�
 - 본문 안에 그 사건과 관계없는 문단(같은 인물의 다른 일정, 기사 끝 관련 소식 등)이 섞여 있으면 무시할 것. background는 반드시 이 사건이 왜 일어났는지에 대한 내용이어야 함
 
 오프닝·클로징
-- opening: 날짜·요일 인사 + 오늘 주요 뉴스 예고, 3~4문장. 날씨 언급은 하지 말 것 (날씨 코너가 따로 있음)
+- opening: 오늘 주요 뉴스 예고, 2~3문장. "오늘 아침 주요 뉴스를 전해드리겠습니다."처럼 바로 본론으로 시작할 것
+  인사말("좋은 아침입니다", "안녕하세요")과 날짜·요일은 쓰지 말 것 (청취자 이름을 넣은 인사가 방송 앞에 자동으로 붙음)
+  날씨 언급도 하지 말 것 (날씨 코너가 따로 있음)
 - closing: 2문장, 따뜻한 마무리
 - title: 오늘 방송 제목 (톱뉴스를 반영, 25자 이내)
 
@@ -139,13 +144,22 @@ def parse_json(text):
     return json.loads(text[start:end + 1])
 
 
-def ask_json(system, user, max_tokens, usage_log):
+SHORTER_HINT = ("\n\n[중요] 직전 응답이 너무 길어 잘렸습니다. "
+                "segments는 9개로, points는 3개로, background와 summary는 2문장으로 줄여 쓰세요.")
+
+
+def ask_json(system, user, max_tokens, usage_log, shorter_hint=None):
+    """JSON 응답을 받는다. 잘리면 shorter_hint를 붙여 분량을 줄여 한 번 더, JSON이 깨지면 한 번 더."""
     last_err = None
-    for _ in range(2):  # JSON이 깨지면 한 번 더
-        text, usage, stop = call_bedrock(system, user, max_tokens)
+    prompt = user
+    for _ in range(2):
+        text, usage, stop = call_bedrock(system, prompt, max_tokens)
         usage_log.append(usage)
         if stop == "max_tokens":
-            last_err = RuntimeError("응답이 maxTokens에서 잘림")
+            print(f"[잘림] usage={usage}")   # completion_tokens 확인용
+            last_err = RuntimeError(f"응답이 maxTokens에서 잘림 (usage={usage})")
+            if shorter_hint:
+                prompt = user + shorter_hint
             continue
         try:
             return parse_json(text)
@@ -188,18 +202,40 @@ def weather_prompt(weather):
                     f"강수형태 {x['precip']}, 강수확률 최대 {x['pop']}%")
 
         lines.append(
-            f"[{r['key']}] {r['name']} | 최저 {r['temp_min']:.0f}도 / 최고 {r['temp_max']:.0f}도 | "
+            f"[{r['key']}] {r['name']} | 최저 {temp_word(r['temp_min'])} / 최고 {temp_word(r['temp_max'])} | "
             f"{fmt('morning', '아침')} | {fmt('afternoon', '오후')} | {fmt('evening', '저녁')} | "
             f"비 오는 시간: {', '.join(r['rain_hours']) or '없음'} | 최대 풍속 {r.get('wind_max') or 0}m/s"
         )
     return f"날짜: {weather['date']}\n\n" + "\n".join(lines)
 
 
+def temp_word(t):
+    """-3 → '영하 3도', 5 → '5도' (음성으로 읽기 좋게)"""
+    t = round(t)
+    return f"영하 {-t}도" if t < 0 else f"{t}도"
+
+
+GREETING = re.compile(r"^\s*(안녕하세요[^.!?]*[.!?]|[^.!?]*던에어[^.!?]*날씨입니다[.!?])\s*")
+
+
+def check_weather(r, m):
+    """모델 멘트 검사: 앞의 인사말은 지우고, 최저·최고 기온이 데이터와 다르면 None (→ 기본 멘트 사용)."""
+    if not m or not m.get("script"):
+        return None
+    script = m["script"]
+    while GREETING.match(script):
+        script = GREETING.sub("", script, count=1)
+    if temp_word(r["temp_min"]) not in script or temp_word(r["temp_max"]) not in script:
+        print(f"날씨 멘트 기온 불일치 → 기본 멘트 사용 [{r['key']}]: {m['script']}")
+        return None
+    return {**m, "script": script}
+
+
 def fallback_weather(r):
-    """모델이 빠뜨린 지역은 숫자로만 기본 멘트를 만든다."""
+    """모델이 빠뜨렸거나 기온이 틀린 지역은 숫자로만 기본 멘트를 만든다."""
     rain = bool(r["rain_hours"])
     return {
-        "script": f"{r['name']}은 아침 {r['temp_min']:.0f}도, 낮 최고 {r['temp_max']:.0f}도까지 오릅니다. "
+        "script": f"{r['name']}은 아침 최저 {temp_word(r['temp_min'])}, 낮 최고 {temp_word(r['temp_max'])}까지 오릅니다. "
                   + ("비 소식이 있으니 우산 챙기세요." if rain else "얇은 겉옷 하나 챙기시면 좋겠어요."),
         "summary": "비 소식 있어요" if rain else "대체로 맑아요",
         "outfit": "우산 필수" if rain else "얇은 겉옷",
@@ -254,6 +290,19 @@ def speech(*parts):
     return " ".join(p.strip() for p in parts if p and p.strip())
 
 
+# 오프닝 인사: 대본은 모두에게 하나라서, 청취자 이름 자리는 {nickname} 으로 비워 두고
+# 프론트가 재생할 때 로그인한 닉네임으로 바꿔 넣는다.
+GREETING_RE = re.compile(r"^(좋은 아침|안녕하세요|안녕하십니까|반갑습니다|\d{4}년|\d{1,2}월\s*\d{1,2}일)")
+
+
+def opening_body(text):
+    """LLM이 프롬프트와 달리 인사·날짜 문장을 앞에 넣었으면 떼어낸다."""
+    sentences = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    while sentences and GREETING_RE.match(sentences[0]):
+        sentences.pop(0)
+    return " ".join(sentences)
+
+
 def build_segment(seg_id, kind, category, raw, pool):
     ids = [i for i in raw.get("ids", []) if i in pool]
     sources, seen = [], set()
@@ -294,7 +343,7 @@ def lambda_handler(event, context):
     w = ask_json(SYSTEM_WEATHER, weather_prompt(weather), 6000, usage)
     weather_out = {}
     for r in weather["regions"]:
-        m = w.get("regions", {}).get(r["key"]) or fallback_weather(r)
+        m = check_weather(r, w.get("regions", {}).get(r["key"])) or fallback_weather(r)
         weather_out[r["key"]] = {
             "name": r["name"], "temp_min": r["temp_min"], "temp_max": r["temp_max"],
             "pop": max((p["pop"] for p in r["periods"].values()), default=0),
@@ -305,14 +354,20 @@ def lambda_handler(event, context):
 
     # 2) 뉴스 편성
     pool = index_candidates(news)
-    n = ask_json(SYSTEM_NEWS, news_prompt(pool, date_label), 12000, usage)
+    n = ask_json(SYSTEM_NEWS, news_prompt(pool, date_label), 20000, usage, SHORTER_HINT)
     fix_top(n, pool)
 
     segments = [build_segment("top", "top", "오늘의 톱뉴스", n["top"], pool)]
     for i, s in enumerate(n["segments"], 1):
         segments.append(build_segment(f"s{i}", "news", s["category"], s, pool))
 
-    opening = n["opening"]
+    # 오프닝 = 인사(코드가 만듦) + 본문(LLM)
+    #   greeting : "안녕하세요, {nickname}님. 2026년 10월 17일 금요일입니다."  ← 프론트가 닉네임으로 치환
+    #   speech   : 닉네임 없는 공용 버전 (Polly 음성 · 예전 화면용)
+    today = f"{date.year}년 {date_label}입니다."
+    body = opening_body(n["opening"])
+    greeting = f"안녕하세요, {{nickname}}님. {today}"
+    opening = speech("안녕하세요.", today, body)
     closing = n["closing"]
     news_seconds = sum(s["duration_estimate"] for s in segments)
     avg_weather = round(sum(len(v["speech"]) for v in weather_out.values())
@@ -322,7 +377,12 @@ def lambda_handler(event, context):
         "date": weather["date"],
         "date_label": date_label,
         "title": n["title"],
-        "opening": {"speech": opening, "duration_estimate": round(len(opening) / CHARS_PER_SEC)},
+        "opening": {
+            "speech": opening,
+            "greeting": greeting,
+            "body": body,
+            "duration_estimate": round(len(opening) / CHARS_PER_SEC),
+        },
         "weather": weather_out,          # 프론트에서 지역 key로 골라 재생
         "segments": segments,            # 톱뉴스 → 카테고리 뉴스 순서
         "closing": {"speech": closing, "duration_estimate": round(len(closing) / CHARS_PER_SEC)},
