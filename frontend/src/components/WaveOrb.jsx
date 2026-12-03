@@ -58,7 +58,7 @@ export default function WaveOrb({ size, playing, getLevel: getLevelProp, dark })
     const dots = Array.from({ length: 70 }, () => ({
       u: Math.random(),
       off: (Math.random() - 0.5) * 2,
-      sp: 0.01 + Math.random() * 0.025,
+      sp: 0.006 + Math.random() * 0.014,
       tw: Math.random() * Math.PI * 2,
       r: 0.6 + Math.random() * 1.2,
     }))
@@ -83,7 +83,8 @@ export default function WaveOrb({ size, playing, getLevel: getLevelProp, dark })
       const t = now / 1000
       const { level, voice } = sig.update(playingRef.current ? getLevel() : 0)
 
-      if (!reduce) flow += dt * (0.5 + voice * 1.3 + level * 1.0)
+      // 물결이 흐르는 속도 — 숫자를 줄이면 더 천천히 (조용할 때 / 말할 때 더해지는 만큼 / 볼륨만큼)
+      if (!reduce) flow += dt * (0.25 + voice * 0.55 + level * 0.35)
 
       const isDark = darkRef.current ?? pageIsDark()
       const pal = PALETTE[isDark ? 'dark' : 'light']
@@ -124,7 +125,7 @@ export default function WaveOrb({ size, playing, getLevel: getLevelProp, dark })
       // 떠다니는 점
       ctx.fillStyle = grad
       for (const d of dots) {
-        if (!reduce) d.u = (d.u + dt * d.sp * (1 + voice * 1.5)) % 1
+        if (!reduce) d.u = (d.u + dt * d.sp * (1 + voice * 0.8)) % 1
         const env = Math.sin(Math.PI * d.u)
         const y = waveY(d.u, 0, A, twist, cy) + d.off * (H * 0.12 + A * 0.8) * env
         ctx.globalAlpha = env * (0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * 2 + d.tw))) * (0.5 + voice * 0.5)
