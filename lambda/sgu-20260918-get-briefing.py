@@ -7,6 +7,8 @@ Lambda 함수 URL로 열어서 프론트가 fetch로 호출한다.
   GET {URL}?list=1             히스토리 목록 (최신순)
 
 응답: {"meta": DynamoDB 항목, "script": S3 대본 전문} / 목록은 {"items": [...]}
+      script.audio[지역].url 에 방송 mp3 임시 주소(presigned URL)를 붙여서 내려준다.
+      (대본에 audio 정보가 없으면 audio/YYYY/MM/DD/briefing-{지역}.mp3 가 있는지 찾아본다)
 환경 변수: BUCKET, TABLE(기본 DawnAirBriefing)
 Lambda 설정: Python 3.12 / 타임아웃 10초 / 계층 없음
 권한: dynamodb:GetItem, dynamodb:Scan, s3:GetObject
@@ -17,12 +19,20 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
 
 KST = timezone(timedelta(hours=9))
 BUCKET = os.environ["BUCKET"]
 TABLE = os.environ.get("TABLE", "DawnAirBriefing")
+AUDIO_URL_TTL = 6 * 3600  # mp3 임시 주소 유효 시간(초)
 
-s3 = boto3.client("s3")
+# 임시 주소가 서울 리전 주소(…s3.ap-northeast-2.amazonaws.com)로 만들어지도록 리전 · 서명 방식을 지정
+s3 = boto3.client(
+    "s3",
+    region_name=os.environ.get("AWS_REGION", "ap-northeast-2"),
+    config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+)
 table = boto3.resource("dynamodb").Table(TABLE)
 
 
@@ -61,12 +71,37 @@ def list_briefings():
     return sorted(items, key=lambda x: x["date"], reverse=True)
 
 
+def attach_audio_urls(script):
+    """지역별 mp3 에 브라우저가 바로 열 수 있는 임시 주소(url)를 붙인다."""
+    audio = script.get("audio") or {}
+    if not audio:
+        # TTS 단계 결과가 대본에 없으면(직접 올린 mp3 등) 정해진 경로에 파일이 있는지 확인
+        y, m, d = script["date"].split("-")
+        for region in script.get("weather") or {}:
+            key = f"audio/{y}/{m}/{d}/briefing-{region}.mp3"
+            try:
+                s3.head_object(Bucket=BUCKET, Key=key)
+            except ClientError:
+                continue
+            audio[region] = {"key": key}
+    for info in audio.values():
+        info["url"] = s3.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": BUCKET, "Key": info["key"]},
+            ExpiresIn=AUDIO_URL_TTL,
+        )
+    if audio:
+        script["audio"] = audio
+    return script
+
+
 def get_briefing(date):
     meta = table.get_item(Key={"date": date}).get("Item")
     if not meta:
         return None
     obj = s3.get_object(Bucket=BUCKET, Key=meta["scriptKey"])
-    return {"meta": meta, "script": json.loads(obj["Body"].read())}
+    script = attach_audio_urls(json.loads(obj["Body"].read()))
+    return {"meta": meta, "script": script}
 
 
 def lambda_handler(event, context):
@@ -79,7 +114,8 @@ def lambda_handler(event, context):
         b = get_briefing(q["date"])
         if not b:
             return respond(404, {"error": f"{q['date']} 방송이 없습니다."})
-        return respond(200, b, cache=86400)  # 지난 방송은 바뀌지 않음
+        # 지난 방송은 바뀌지 않지만, mp3 임시 주소가 만료되기 전에 새로 받도록 캐시는 1시간
+        return respond(200, b, cache=3600)
 
     # 기본: 오늘 방송. 아직 없으면(새벽 생성 전) 가장 최근 방송
     b = get_briefing(datetime.now(KST).strftime("%Y-%m-%d"))
