@@ -7,6 +7,8 @@ import TodayPage from './pages/TodayPage'
 import ScriptPage from './pages/ScriptPage'
 import HistoryPage from './pages/HistoryPage'
 import PlayerPage from './pages/PlayerPage'
+import InstallPrompt from './components/InstallPrompt'
+
 
 /*
  * 화면 구성 (피그마 와이어프레임 번호)
@@ -23,6 +25,7 @@ export default function App() {
       <UserProvider>
         <PlayerProvider>
           <Gate />
+          <InstallPrompt />
         </PlayerProvider>
       </UserProvider>
     </BrowserRouter>
@@ -44,5 +47,6 @@ function Gate() {
       </Route>
       <Route path="player" element={<PlayerPage />} />
     </Routes>
+    
   )
 }
