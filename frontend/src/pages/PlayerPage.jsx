@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import Icon from '../components/Icon'
 import Logo from '../components/Logo'
-import BroadcastOrb from '../components/BroadcastOrb'
+import WaveOrb from '../components/WaveOrb'
 import { getBriefing } from '../api/briefing'
 import { usePlayer } from '../context/PlayerContext'
 import { currentHourKST, dateParts, formatClock, formatDuration, formatLongDate, formatRate, todayKey } from '../utils/date'
@@ -91,7 +91,7 @@ export default function PlayerPage() {
 
       <div className="player-page__body container">
         <section className="now-playing" aria-label="지금 재생 중">
-          <BroadcastOrb />
+          <WaveOrb />
 
           <h1 className="now-playing__greeting">{greeting()}</h1>
           <p className="now-playing__muted">

@@ -10,7 +10,8 @@
 // 백엔드 응답(script.json)을 화면에서 쓰는 형태로 바꿔서 돌려줍니다.
 //   briefing : { date, title, duration, weather, weatherSummary, headlines[{time, category, title}], categories, timeline }
 //   script   : { date, segments[{ start, category, title, text, points, background, why, sources }] }
-// 음성은 브라우저 speechSynthesis 가 timeline 의 문장들을 읽어요 (PlayerContext 참고).
+// 음성: 방송 mp3 가 있으면 mp3 를 재생하고(briefing.audio), 없으면 브라우저 speechSynthesis 가
+//       timeline 의 문장들을 읽어요 (PlayerContext 참고).
 
 import { mockGet, mockList } from './mock'
 import { getCachedUser } from './user'
@@ -107,11 +108,62 @@ export function buildTimeline(script, region = DEFAULT_REGION) {
   return { parts, total: t }
 }
 
+/**
+ * 글자 수로 추정한 타임라인을 실제 mp3 시간에 맞춰요.
+ * - TTS 단계가 남긴 챕터(파트별 실제 시작 시간)가 있으면 파트마다 그 구간에 맞추고
+ * - 없으면(직접 올린 mp3 등) 전체 길이 비율로 늘리거나 줄여요.
+ * 파트 안의 문장 시간은 같은 비율로 맞춰요.
+ */
+function alignToAudio(timeline, audio) {
+  const total = audio?.duration
+  if (!total) return timeline
+  const starts = new Map((audio.chapters ?? []).map((c) => [c.key, c.start]))
+  const exact = timeline.parts.every((p) => starts.has(p.key))
+  const ratio = total / (timeline.total || 1)
+
+  const parts = timeline.parts.map((p, i) => {
+    const next = timeline.parts[i + 1]
+    const start = exact ? starts.get(p.key) : p.start * ratio
+    const end = exact ? (next ? starts.get(next.key) : total) : p.end * ratio
+    const k = p.end > p.start ? (end - start) / (p.end - p.start) : 0
+    const sentences = p.sentences.map((s) => ({
+      ...s,
+      start: start + (s.start - p.start) * k,
+      end: start + (s.end - p.start) * k,
+    }))
+    return { ...p, start, end, sentences }
+  })
+  return { parts, total }
+}
+
+/**
+ * mp3 길이를 서버가 몰랐을 때(직접 올린 mp3 등), 플레이어가 실제 길이를 읽은 뒤 다시 맞춰요.
+ */
+export function fitBriefingToDuration(briefing, duration) {
+  const timeline = alignToAudio(briefing.timeline, { duration })
+  return {
+    ...briefing,
+    duration: Math.round(duration),
+    headlines: headlinesOf(timeline),
+    timeline,
+    audio: briefing.audio && { ...briefing.audio, duration },
+  }
+}
+
 // ---------------------------------------------------------------- 화면용 형태로 변환
+function headlinesOf(timeline) {
+  return timeline.parts
+    .filter((p) => p.key === 'weather' || p.segment)
+    .map((p) => ({ time: p.start, category: p.category, title: p.title }))
+}
+
 function toBriefing(meta, script) {
   const region = script.weather?.[DEFAULT_REGION] ? DEFAULT_REGION : Object.keys(script.weather ?? {})[0]
   const w = script.weather?.[region]
-  const timeline = buildTimeline(script, region)
+  // get_briefing 이 mp3 임시 주소(url)를 붙여줘요. 지역 mp3 가 없으면 아무 지역이나
+  const a = script.audio?.[region] ?? Object.values(script.audio ?? {})[0]
+  const audio = a?.url ? { url: a.url, duration: a.duration ?? null, chapters: a.chapters ?? [] } : null
+  const timeline = alignToAudio(buildTimeline(script, region), audio)
   const news = timeline.parts.filter((p) => p.segment)
   return {
     date: script.date,
@@ -119,11 +171,10 @@ function toBriefing(meta, script) {
     duration: Math.round(timeline.total),
     weather: w && { region: w.name, sky: w.summary, min: w.temp_min, max: w.temp_max, rainProb: w.pop },
     weatherSummary: w?.outfit ?? '',
-    headlines: timeline.parts
-      .filter((p) => p.key === 'weather' || p.segment)
-      .map((p) => ({ time: p.start, category: p.category, title: p.title })),
+    headlines: headlinesOf(timeline),
     categories: [...new Set(news.map((p) => p.category).filter((c) => c !== '오늘의 톱뉴스'))],
     timeline, // PlayerContext 가 읽어요
+    audio, // { url, duration, chapters } 또는 null (null 이면 브라우저 음성으로 읽어요)
   }
 }
 
