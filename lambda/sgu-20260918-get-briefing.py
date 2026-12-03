@@ -74,8 +74,7 @@ def list_briefings():
 def attach_audio_urls(script):
     """지역별 mp3 에 브라우저가 바로 열 수 있는 임시 주소(url)를 붙인다."""
     audio = script.get("audio") or {}
-    if not audio:
-        # TTS 단계 결과가 대본에 없으면(직접 올린 mp3 등) 정해진 경로에 파일이 있는지 확인
+    if not audio and "ttsError" not in script:   # TTS 실패한 날은 이전 실행의 mp3를 붙이지 않음
         y, m, d = script["date"].split("-")
         for region in script.get("weather") or {}:
             key = f"audio/{y}/{m}/{d}/briefing-{region}.mp3"
