@@ -1,0 +1,12 @@
+services:
+  web:
+    build:
+      context: .
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL}
+        VITE_USER_API_URL: ${VITE_USER_API_URL}
+    image: devgodda/dawnair-web:1.0
+    container_name: dawnair-web
+    ports:
+      - "8080:80"
+    restart: unless-stopped
